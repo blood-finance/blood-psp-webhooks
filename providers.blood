@@ -1,0 +1,168 @@
+namespace blood_psp_webhooks
+
+/// Strictly verifies a hex-encoded HMAC-SHA256 webhook header with a required prefix (such as
+/// GitHub `X-Hub-Signature-256` with `prefix = "sha256="`, or bare hex with `prefix = ""`).
+///
+/// Supports multiple active signing secrets for key rotation and verifies decoded 32-byte digests
+/// via `ct_eq`.
+pub fn verify_sha256_hex_webhook(
+    header: str,
+    prefix: str,
+    payload: str,
+    secrets: [str],
+) fails { Error } {
+    if secrets.len() == 0 {
+        fail Error.EmptySecrets
+    }
+    for s_idx in 0..secrets.len() {
+        if secrets[s_idx].is_empty() {
+            fail Error.InvalidSecret
+        }
+    }
+    if header.is_empty() {
+        fail Error.EmptyInput
+    }
+    if !header.starts_with(prefix) {
+        fail Error.InvalidHeader
+    }
+    let hex_part: str = header[prefix.len()..header.len()]
+    let sig: [u8; 32] = hex_decode_32(hex_part)?
+
+    let matched: bool = false
+    for s_idx in 0..secrets.len() {
+        let expected: [u8; 32] = hmac_sha256(secrets[s_idx], payload)
+        if ct_eq(expected, sig) {
+            matched = true
+        }
+    }
+    if !matched {
+        fail Error.SignatureMismatch
+    }
+}
+
+/// Strictly verifies a Base64-encoded HMAC-SHA256 webhook header (such as Shopify
+/// `X-Shopify-Hmac-Sha256`) against raw `payload` bytes and one or more active signing secrets.
+pub fn verify_sha256_b64_webhook(
+    header: str,
+    payload: str,
+    secrets: [str],
+) fails { Error } {
+    if secrets.len() == 0 {
+        fail Error.EmptySecrets
+    }
+    for s_idx in 0..secrets.len() {
+        if secrets[s_idx].is_empty() {
+            fail Error.InvalidSecret
+        }
+    }
+    if header.is_empty() {
+        fail Error.EmptyInput
+    }
+    let sig: [u8; 32] = base64_decode_32(header)?
+
+    let matched: bool = false
+    for s_idx in 0..secrets.len() {
+        let expected: [u8; 32] = hmac_sha256(secrets[s_idx], payload)
+        if ct_eq(expected, sig) {
+            matched = true
+        }
+    }
+    if !matched {
+        fail Error.SignatureMismatch
+    }
+}
+
+fn push_adyen_escaped(mut out: std.bytes.Bytes, field: str) {
+    let fb: [u8] = field
+    for i in 0..fb.len() {
+        let c: u8 = fb[i]
+        if c == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if c == ':' {
+            out.push_byte('\\')
+            out.push_byte(':')
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+/// Constructs Adyen's canonical notification HMAC signing string by escaping `\` -> `\\` and
+/// `:` -> `\:` inside each field and joining all 8 fields with `:`:
+/// `pspReference:originalReference:merchantAccountCode:merchantReference:value:currency:eventCode:success`.
+pub fn compute_adyen_signing_string(
+    psp_ref: str,
+    orig_ref: str,
+    merchant_acct: str,
+    merchant_ref: str,
+    value: str,
+    currency: str,
+    event_code: str,
+    success: str,
+) -> str {
+    let cap: u64 = psp_ref.len()
+        + orig_ref.len()
+        + merchant_acct.len()
+        + merchant_ref.len()
+        + value.len()
+        + currency.len()
+        + event_code.len()
+        + success.len()
+        + 16
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    push_adyen_escaped(mut out, psp_ref)
+    out.push_byte(':')
+    push_adyen_escaped(mut out, orig_ref)
+    out.push_byte(':')
+    push_adyen_escaped(mut out, merchant_acct)
+    out.push_byte(':')
+    push_adyen_escaped(mut out, merchant_ref)
+    out.push_byte(':')
+    push_adyen_escaped(mut out, value)
+    out.push_byte(':')
+    push_adyen_escaped(mut out, currency)
+    out.push_byte(':')
+    push_adyen_escaped(mut out, event_code)
+    out.push_byte(':')
+    push_adyen_escaped(mut out, success)
+    out.to_str() ?? ""
+}
+
+/// Strictly verifies an Adyen notification `additionalData.hmacSignature` (Base64-encoded
+/// HMAC-SHA256) using a hex-encoded Adyen HMAC key and the 8 canonical notification fields.
+pub fn verify_adyen_webhook(
+    hex_hmac_key: str,
+    expected_b64_sig: str,
+    psp_ref: str,
+    orig_ref: str,
+    merchant_acct: str,
+    merchant_ref: str,
+    value: str,
+    currency: str,
+    event_code: str,
+    success: str,
+) fails { Error } {
+    if hex_hmac_key.is_empty() {
+        fail Error.InvalidSecret
+    }
+    let key: Vec<u8> = hex_decode(hex_hmac_key)?
+    if expected_b64_sig.is_empty() {
+        fail Error.EmptyInput
+    }
+    let sig: [u8; 32] = base64_decode_32(expected_b64_sig)?
+    let signing_string: str = compute_adyen_signing_string(
+        psp_ref,
+        orig_ref,
+        merchant_acct,
+        merchant_ref,
+        value,
+        currency,
+        event_code,
+        success,
+    )
+    let expected: [u8; 32] = hmac_sha256(key, signing_string)
+    if !ct_eq(expected, sig) {
+        fail Error.SignatureMismatch
+    }
+}

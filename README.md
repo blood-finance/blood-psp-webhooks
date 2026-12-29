@@ -1,0 +1,90 @@
+# `blood-psp-webhooks`
+
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money payment processing without an independent security review. `ct_eq` is a best-effort XOR-accumulator byte comparison without inline assembly timing barriers.
+
+**`blood-psp-webhooks`** is a pure, deterministic, zero-capability (`caps: []`) PSP webhook signature verification library written in [Blood](https://github.com/anomalyco/blood).
+
+Every verifier declares zero production `needs { ... }` host services and accepts an explicit `now_unix: u64` clock reading — keeping cryptographic webhook verification completely isolated from `.Clock`, `.Net`, `.Fs`, `.Env`, and `.Process`.
+
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| :--- | :--- |
+| **Capability Isolation** | `caps: []` · zero production `needs {}` host services · explicit `now_unix: u64` |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 13/13 VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (188 cases, 16 corpus, **1,152 edges** observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **99.05%** (104/105 viable killed, **0 unviable**, 0 timeouts; 1 mathematically equivalent `>=` vs `>`) |
+| **Native `-O3` Speed** | `bench_verify_standard_webhook`: **245.9 ns/iter** (~4.07M/s) · `bench_verify_stripe_webhook`: **252.6 ns/iter** (~3.96M/s) |
+
+## Features (`v0.1.0`)
+
+- **Crypto & Replay Primitives (`crypto.blood`):**
+  - `ct_eq(a, b)`: Best-effort constant-time byte comparison via `.black_box()` XOR accumulator (honestly documented as best-effort without inline assembly barriers; all webhook verifiers compare decoded fixed 32-byte digests).
+  - Strict lowercase/uppercase ASCII hex (`hex_decode`, `hex_decode_32`, `hex_encode`) and strict RFC 4648 standard Base64 (`base64_encode`, `base64_decode`, `base64_decode_32`).
+  - One-shot and zero-allocation streaming HMAC-SHA256 wrappers over `std.crypto` (`hmac_sha256`, `hmac_sha256_dot2`, `hmac_sha256_dot3`).
+  - Strict canonical Unix timestamp parser (`parse_unix_timestamp`) and replay-window validator (`validate_timestamp_window(ts, now_unix, max_age_secs, max_future_skew_secs)`) rejecting `ts == 0`, expired deliveries (`now - ts > max_age`), and excessive future skew (`ts - now > max_future`).
+- **Stripe (`stripe.blood`):**
+  - `verify_stripe_webhook(header, payload, secrets, now_unix, tolerance_secs)` and `parse_stripe_signature_header(header)`.
+  - Parses `t=<u64>,v1=<64-hex>` pairs, supporting multiple `v1=` signatures and multiple active signing secrets for zero-downtime key rotation, ignoring legacy `v0=` keys while rejecting missing/duplicate `t=`, malformed hex, empty secrets, and out-of-window timestamps.
+- **Standard Webhooks / Svix (`standard_webhooks.blood`):**
+  - `verify_standard_webhook(msg_id, timestamp_header, sig_header, payload, secrets, now_unix, tolerance_secs)`.
+  - Strips optional `whsec_` prefix and strictly Base64-decodes active secrets, parses space-delimited `v1,<base64_sig>` entries (ignoring unknown versions while requiring at least one matching `v1`), and verifies `HMAC-SHA256(decoded_secret, "${msg_id}.${timestamp}.${payload}")`.
+- **GitHub, Shopify & Adyen (`providers.blood`):**
+  - `verify_sha256_hex_webhook(header, prefix, payload, secrets)` — GitHub `X-Hub-Signature-256` (`prefix = "sha256="`) or bare hex (`prefix = ""`) with multi-secret rotation.
+  - `verify_sha256_b64_webhook(header, payload, secrets)` — Shopify `X-Shopify-Hmac-Sha256` / generic Base64 HMAC-SHA256 with multi-secret rotation.
+  - `compute_adyen_signing_string(...)` & `verify_adyen_webhook(...)` — exact Adyen `\` -> `\\` and `:` -> `\:` escaping across all 8 canonical notification fields with hex-decoded HMAC key and Base64 signature verification.
+
+## Install
+
+```sh
+blood pkg add github:blood-finance/blood-psp-webhooks@v0.1.0 --name blood_psp_webhooks
+```
+
+## Quick Example
+
+```blood
+namespace demo
+
+pub fn handle_stripe(
+    sig_header: str,
+    raw_body: str,
+    active_secrets: [str],
+    now_unix: u64,
+) fails { blood_psp_webhooks.Error } {
+    blood_psp_webhooks.verify_stripe_webhook(
+        sig_header,
+        raw_body,
+        active_secrets,
+        now_unix,
+        300,
+    )?
+}
+```
+
+## Verification & Benchmarks
+
+Verified on Apple Silicon (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and machine load):
+
+```sh
+blood check --all-errors
+blood lint
+blood test
+blood test --release --engine native
+blood test --release --guard=underflow
+blood test --release --asan
+blood test --fuzz 5s
+blood bench --samples 10 --min-ms 150
+```
+
+| Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `blood_psp_webhooks.bench_verify_stripe_webhook` | **252.6 ns/iter** | 255.8 ns/iter | 1.7 MiB | Full `Stripe-Signature` parse + replay check + streaming HMAC-SHA256 + `ct_eq` (~3.96M/s) |
+| `blood_psp_webhooks.bench_verify_standard_webhook` | **245.9 ns/iter** | 246.8 ns/iter | 1.8 MiB | Full Standard Webhooks / Svix `whsec_` decode + `v1,<b64>` parse + streaming HMAC-SHA256 + `ct_eq` (~4.07M/s) |
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)).

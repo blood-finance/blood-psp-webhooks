@@ -1,0 +1,121 @@
+namespace blood_psp_webhooks
+
+/// Parsed components of a Stripe `Stripe-Signature` header (`t=<u64>,v1=<64-hex>,...`).
+pub struct StripeSignatureHeader {
+    pub timestamp: u64
+    pub timestamp_raw: str
+    pub v1_signatures: Vec<[u8; 32]>
+}
+
+/// Strictly parses a Stripe `Stripe-Signature` header into its canonical Unix timestamp and all
+/// decoded 32-byte `v1` HMAC-SHA256 signatures.
+///
+/// - Rejects empty headers (`Error.EmptyInput`).
+/// - Rejects empty comma segments, entries missing `=`, empty keys/values, missing `t=`, and
+///   duplicate `t=` entries (`Error.InvalidHeader`).
+/// - Rejects invalid or zero timestamps (`Error.InvalidTimestamp`).
+/// - Rejects malformed `v1=` hex signatures (`Error.InvalidHex`).
+/// - Ignores unknown scheme keys (such as legacy `v0=`) while requiring at least one valid `v1=`
+///   signature (`Error.MissingSignature`).
+pub fn parse_stripe_signature_header(header: str) -> StripeSignatureHeader fails { Error } {
+    let hb: [u8] = header
+    let n: u64 = hb.len()
+    if n == 0 {
+        fail Error.EmptyInput
+    }
+
+    let has_ts: bool = false
+    let ts_val: u64 = 0
+    let ts_start: u64 = 0
+    let ts_end: u64 = 0
+    let sigs: Vec<[u8; 32]> = Vec.with_capacity(2)
+
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || hb[i] == ',' {
+            let eq_idx: u64 = i
+            let j: u64 = seg_start
+            while j < i {
+                if hb[j] == '=' {
+                    eq_idx = j
+                    break
+                }
+                j += 1
+            }
+            if eq_idx == i || eq_idx == seg_start || eq_idx + 1 == i {
+                fail Error.InvalidHeader
+            }
+            let key: str = header[seg_start..eq_idx]
+            let val: str = header[(eq_idx + 1)..i]
+            if key == "t" {
+                if has_ts {
+                    fail Error.InvalidHeader
+                }
+                ts_val = parse_unix_timestamp(val)?
+                has_ts = true
+                ts_start = eq_idx + 1
+                ts_end = i
+            } else if key == "v1" {
+                let decoded: [u8; 32] = hex_decode_32(val)?
+                sigs.push(decoded)
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+
+    if !has_ts {
+        fail Error.InvalidHeader
+    }
+    if sigs.is_empty() {
+        fail Error.MissingSignature
+    }
+
+    StripeSignatureHeader {
+        timestamp: ts_val,
+        timestamp_raw: header[ts_start..ts_end].clone(),
+        v1_signatures: sigs,
+    }
+}
+
+/// Strictly verifies a Stripe webhook `Stripe-Signature` header against `payload` and one or more
+/// active signing secrets (supporting zero-downtime key rotation and multiple `v1=` signatures).
+///
+/// Computes `HMAC-SHA256(secret, "${t}.${payload}")` for every active secret and compares against
+/// every parsed `v1` signature using `ct_eq` without short-circuiting. Enforces replay protection
+/// with explicit `now_unix` and symmetric past/future `tolerance_secs`.
+pub fn verify_stripe_webhook(
+    header: str,
+    payload: str,
+    secrets: [str],
+    now_unix: u64,
+    tolerance_secs: u64,
+) fails { Error } {
+    if secrets.len() == 0 {
+        fail Error.EmptySecrets
+    }
+    for s_idx in 0..secrets.len() {
+        if secrets[s_idx].is_empty() {
+            fail Error.InvalidSecret
+        }
+    }
+
+    let parsed: StripeSignatureHeader = parse_stripe_signature_header(header)?
+    validate_timestamp_window(parsed.timestamp, now_unix, tolerance_secs, tolerance_secs)?
+
+    let matched: bool = false
+    for s_idx in 0..secrets.len() {
+        let expected: [u8; 32] = hmac_sha256_dot2(secrets[s_idx], parsed.timestamp_raw, payload)
+        for v_idx in 0..parsed.v1_signatures.len() {
+            let sig: [u8; 32] = parsed.v1_signatures[v_idx]
+            if ct_eq(expected, sig) {
+                matched = true
+            }
+        }
+    }
+
+    if !matched {
+        fail Error.SignatureMismatch
+    }
+}

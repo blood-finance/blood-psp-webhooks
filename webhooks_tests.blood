@@ -1,0 +1,578 @@
+namespace blood_psp_webhooks
+
+// =============================================================================
+// 1. Crypto Primitives: ct_eq, Hex, Base64, HMAC-SHA256, Timestamp Replay Window
+// =============================================================================
+
+test "ct_eq compares byte slices without early exit and rejects length or bit mismatches" {
+    let empty: [u8; 0] = []
+    assert ct_eq(empty, empty)
+
+    let a: [u8; 4] = [0x10u8, 0x20u8, 0x30u8, 0x40u8]
+    let b: [u8; 4] = [0x10u8, 0x20u8, 0x30u8, 0x40u8]
+    assert ct_eq(a, b)
+
+    // Length mismatches
+    let short: [u8; 3] = [0x10u8, 0x20u8, 0x30u8]
+    let long: [u8; 5] = [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x00u8]
+    assert !ct_eq(a, short)
+    assert !ct_eq(short, a)
+    assert !ct_eq(a, long)
+    assert !ct_eq(a, empty)
+    assert !ct_eq(empty, a)
+
+    // Single-bit diffs at first, middle, last byte, and high bit
+    let diff_first: [u8; 4] = [0x11u8, 0x20u8, 0x30u8, 0x40u8]
+    let diff_mid: [u8; 4] = [0x10u8, 0x20u8, 0x31u8, 0x40u8]
+    let diff_last: [u8; 4] = [0x10u8, 0x20u8, 0x30u8, 0xC0u8]
+    assert !ct_eq(a, diff_first)
+    assert !ct_eq(a, diff_mid)
+    assert !ct_eq(a, diff_last)
+
+    // Canceling byte differences (kills replacing bitwise OR with XOR or sum)
+    let p1: [u8; 2] = [0x01u8, 0x01u8]
+    let p2: [u8; 2] = [0x02u8, 0x02u8]
+    let p3: [u8; 2] = [0x02u8, 0x00u8]
+    assert !ct_eq(p1, p2)
+    assert !ct_eq(p1, p3)
+}
+
+test "strict lowercase/uppercase hex_decode, hex_decode_32, and hex_encode" {
+    assert hex_decode("")?.is_empty()
+    assert hex_encode("") == ""
+
+    // Full nibble boundary coverage: 0, 9, a, f, A, F
+    let lower: Vec<u8> = hex_decode("09af00ffdeadbeef")?
+    let upper: Vec<u8> = hex_decode("09AF00FFDEADBEEF")?
+    let mixed: Vec<u8> = hex_decode("09aF00fFDeAdBeEf")?
+    assert ct_eq(lower, upper)
+    assert ct_eq(lower, mixed)
+    assert lower.len() == 8
+    assert lower[0] == 0x09u8
+    assert lower[1] == 0xAFu8
+    assert lower[2] == 0x00u8
+    assert lower[3] == 0xFFu8
+    assert lower[4] == 0xDEu8
+    assert lower[7] == 0xEFu8
+    assert hex_encode(lower) == "09af00ffdeadbeef"
+
+    // Odd length and non-hex boundary chars ('/', ':', '@', 'G', '`', 'g', space, '0x')
+    assert (try hex_decode("a")) == .Err(Error.InvalidHex)
+    assert (try hex_decode("abc")) == .Err(Error.InvalidHex)
+    assert (try hex_decode("0/")) == .Err(Error.InvalidHex)
+    assert (try hex_decode("/0")) == .Err(Error.InvalidHex)
+    assert (try hex_decode("0:")) == .Err(Error.InvalidHex)
+    assert (try hex_decode("0@")) == .Err(Error.InvalidHex)
+    assert (try hex_decode("0G")) == .Err(Error.InvalidHex)
+    assert (try hex_decode("0`")) == .Err(Error.InvalidHex)
+    assert (try hex_decode("0g")) == .Err(Error.InvalidHex)
+    assert (try hex_decode(" 0")) == .Err(Error.InvalidHex)
+    assert (try hex_decode("0x00")) == .Err(Error.InvalidHex)
+
+    // hex_decode_32 exact length & nibble checks
+    let d32_hex: str = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    let d32_up: str = "5BDCC146BF60754E6A042426089575C75A003F089D2739839DEC58B964EC3843"
+    let d1: [u8; 32] = hex_decode_32(d32_hex)?
+    let d2: [u8; 32] = hex_decode_32(d32_up)?
+    assert ct_eq(d1, d2)
+    assert d1[0] == 0x5Bu8
+    assert d1[31] == 0x43u8
+    assert hex_encode(d1) == d32_hex
+
+    assert (try hex_decode_32("")) == .Err(Error.InvalidHex)
+    assert (try hex_decode_32("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec38")) == .Err(Error.InvalidHex)
+    assert (try hex_decode_32("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec384")) == .Err(Error.InvalidHex)
+    assert (try hex_decode_32("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec384300")) == .Err(Error.InvalidHex)
+    assert (try hex_decode_32("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec384z")) == .Err(Error.InvalidHex)
+    assert (try hex_decode_32("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec38z3")) == .Err(Error.InvalidHex)
+}
+
+test "strict standard base64_encode, base64_decode, and base64_decode_32" {
+    // RFC 4648 Section 10 test vectors
+    assert base64_encode("") == ""
+    assert base64_encode("f") == "Zg=="
+    assert base64_encode("fo") == "Zm8="
+    assert base64_encode("foo") == "Zm9v"
+    assert base64_encode("foob") == "Zm9vYg=="
+    assert base64_encode("fooba") == "Zm9vYmE="
+    assert base64_encode("foobar") == "Zm9vYmFy"
+
+    assert base64_decode("")?.is_empty()
+    assert ct_eq(base64_decode("Zg==")?, "f")
+    assert ct_eq(base64_decode("Zm8=")?, "fo")
+    assert ct_eq(base64_decode("Zm9v")?, "foo")
+    assert ct_eq(base64_decode("Zm9vYmFy")?, "foobar")
+
+    // Reject missing padding, bad length, whitespace, URL-safe chars, non-zero trailing bits
+    assert (try base64_decode("Zg")) == .Err(Error.InvalidBase64)
+    assert (try base64_decode("Zm8")) == .Err(Error.InvalidBase64)
+    assert (try base64_decode("Zh==")) == .Err(Error.InvalidBase64)
+    assert (try base64_decode("Zm9v\n")) == .Err(Error.InvalidBase64)
+    assert (try base64_decode("Zm9v ")) == .Err(Error.InvalidBase64)
+    assert (try base64_decode("ab-_")) == .Err(Error.InvalidBase64)
+    assert (try base64_decode("====")) == .Err(Error.InvalidBase64)
+
+    // 32-byte Base64 digest decode
+    let b64_32: str = "W9zBRr9gdU5qBCQmCJV1x1oAPwidJzmDnexYuWTsOEM="
+    let raw_32: [u8; 32] = base64_decode_32(b64_32)?
+    assert hex_encode(raw_32) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    assert base64_encode(raw_32) == b64_32
+
+    // Length != 44 rejected
+    assert (try base64_decode_32("")) == .Err(Error.InvalidBase64)
+    assert (try base64_decode_32("W9zBRr9gdU5qBCQmCJV1x1oAPwidJzmDnexYuWTsOEM")) == .Err(Error.InvalidBase64)
+    assert (try base64_decode_32("W9zBRr9gdU5qBCQmCJV1x1oAPwidJzmDnexYuWTsOEM==")) == .Err(Error.InvalidBase64)
+    // 44-char valid Base64 decoding to 31 bytes (ends in ==) must be rejected by n != 32!
+    let b31: [u8; 31] = [0x41u8; 31]
+    let b64_31: str = base64_encode(b31)
+    assert b64_31.len() == 44
+    assert (try base64_decode_32(b64_31)) == .Err(Error.InvalidBase64)
+    // 44-char valid Base64 decoding to 33 bytes (no padding) must be rejected!
+    let b33: [u8; 33] = [0x41u8; 33]
+    let b64_33: str = base64_encode(b33)
+    assert b64_33.len() == 44
+    assert (try base64_decode_32(b64_33)) == .Err(Error.InvalidBase64)
+}
+
+test "hmac_sha256 RFC 4231 test case 2 and streaming dot2/dot3 parity" {
+    // Python verified: hmac.new(b"Jefe", b"what do ya want for nothing?", hashlib.sha256)
+    let mac: [u8; 32] = hmac_sha256("Jefe", "what do ya want for nothing?")
+    assert hex_encode(mac) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    assert base64_encode(mac) == "W9zBRr9gdU5qBCQmCJV1x1oAPwidJzmDnexYuWTsOEM="
+
+    // Streaming helpers match concatenated HMAC byte-for-byte
+    let d2_stream: [u8; 32] = hmac_sha256_dot2("secret", "1700000000", "{\"ok\":true}")
+    let d2_direct: [u8; 32] = hmac_sha256("secret", "1700000000.{\"ok\":true}")
+    assert ct_eq(d2_stream, d2_direct)
+
+    let d3_stream: [u8; 32] = hmac_sha256_dot3("secret", "msg_1", "1700000100", "{\"ok\":true}")
+    let d3_direct: [u8; 32] = hmac_sha256("secret", "msg_1.1700000100.{\"ok\":true}")
+    assert ct_eq(d3_stream, d3_direct)
+}
+
+test "parse_unix_timestamp and validate_timestamp_window enforce exact boundaries" {
+    assert parse_unix_timestamp("1")? == 1
+    assert parse_unix_timestamp("1700000000")? == 1700000000
+    assert parse_unix_timestamp("18446744073709551615")? == std.u64.MAX
+
+    // Reject empty, zero, leading zero, non-digits ('/', ':', '+', '-', space), overflow
+    assert (try parse_unix_timestamp("")) == .Err(Error.InvalidTimestamp)
+    assert (try parse_unix_timestamp("0")) == .Err(Error.InvalidTimestamp)
+    assert (try parse_unix_timestamp("01700000000")) == .Err(Error.InvalidTimestamp)
+    assert (try parse_unix_timestamp("170000000/")) == .Err(Error.InvalidTimestamp)
+    assert (try parse_unix_timestamp("170000000:")) == .Err(Error.InvalidTimestamp)
+    assert (try parse_unix_timestamp("-1700000000")) == .Err(Error.InvalidTimestamp)
+    assert (try parse_unix_timestamp("+1700000000")) == .Err(Error.InvalidTimestamp)
+    assert (try parse_unix_timestamp("1700000000 ")) == .Err(Error.InvalidTimestamp)
+    assert (try parse_unix_timestamp("18446744073709551616")) == .Err(Error.InvalidTimestamp)
+    assert (try parse_unix_timestamp("99999999999999999999")) == .Err(Error.InvalidTimestamp)
+
+    // Replay window checks with asymmetric tolerances (max_age=300, max_future=30)
+    assert (try validate_timestamp_window(0, 1700000000, 300, 30)) == .Err(Error.InvalidTimestamp)
+    validate_timestamp_window(1700000000, 1700000000, 0, 0)?
+    validate_timestamp_window(1699999700, 1700000000, 300, 30)?
+    assert (try validate_timestamp_window(1699999699, 1700000000, 300, 30)) == .Err(Error.TimestampExpired)
+    validate_timestamp_window(1700000030, 1700000000, 300, 30)?
+    assert (try validate_timestamp_window(1700000031, 1700000000, 300, 30)) == .Err(Error.TimestampFuture)
+}
+
+// =============================================================================
+// 2. Stripe Differential Vectors & Negative Security Tests
+// =============================================================================
+
+test "stripe differential vectors: single secret, multi-v1, v0 ignore, key rotation, empty body" {
+    let payload: str = "{\"id\":\"evt_1N9x8L2eZvKYlo2C\",\"type\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"amount\":2000,\"currency\":\"usd\"}}}"
+    let s1: [str; 1] = ["whsec_test_secret_primary_01"]
+    let s12: [str; 2] = ["whsec_test_secret_primary_01", "whsec_test_secret_rotated_02"]
+    // Python-verified HMAC-SHA256 digests for t=1700000000
+    let sig1: str = "66ad375307e5b72daa4276aacfc3e4f83251a3af97d703e33144a357fb6778dc"
+    let sig1_upper: str = "66AD375307E5B72DAA4276AACFC3E4F83251A3AF97D703E33144A357FB6778DC"
+    let sig2: str = "e00bee3a7e3925209fef1bc714e45b69a3b6b775592db2256e916ec9796d83c3"
+    let wrong_sig: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+    let hdr1: str = "t=1700000000,v1=${sig1}"
+    let parsed: StripeSignatureHeader = parse_stripe_signature_header(hdr1)?
+    assert parsed.timestamp == 1700000000
+    assert parsed.timestamp_raw == "1700000000"
+    assert parsed.v1_signatures.len() == 1
+    assert hex_encode(parsed.v1_signatures[0]) == sig1
+
+    // Single secret (lowercase & uppercase hex)
+    verify_stripe_webhook(hdr1, payload, s1, 1700000010, 300)?
+    verify_stripe_webhook("t=1700000000,v1=${sig1_upper}", payload, s1, 1700000010, 300)?
+
+    // Reversed pair order (v1 before t) and ignored legacy v0 scheme
+    verify_stripe_webhook("v0=deadbeef,v1=${sig1},t=1700000000", payload, s1, 1700000000, 300)?
+
+    // Multiple v1 signatures (first wrong, second right; and first right, second wrong)
+    verify_stripe_webhook("t=1700000000,v1=${wrong_sig},v1=${sig1}", payload, s1, 1700000000, 300)?
+    verify_stripe_webhook("t=1700000000,v1=${sig1},v1=${wrong_sig}", payload, s1, 1700000000, 300)?
+
+    // Zero-downtime key rotation across multiple active secrets
+    verify_stripe_webhook("t=1700000000,v1=${sig1}", payload, s12, 1700000000, 300)?
+    verify_stripe_webhook("t=1700000000,v1=${sig2}", payload, s12, 1700000000, 300)?
+    verify_stripe_webhook("t=1700000000,v1=${wrong_sig},v1=${sig2}", payload, s12, 1700000000, 300)?
+
+    // Exact tolerance window boundaries (past and future)
+    verify_stripe_webhook(hdr1, payload, s1, 1700000300, 300)?
+    verify_stripe_webhook(hdr1, payload, s1, 1699999700, 300)?
+
+    // Empty payload differential vector
+    let empty_sig: str = "2c5e6c494882c8ea09fc6f8897d66b7535b8fb446b24dcf38cae213c5fe262de"
+    verify_stripe_webhook("t=1700000000,v1=${empty_sig}", "", s1, 1700000000, 300)?
+}
+
+test "stripe negative tests: tampered body, wrong secret, replay, duplicate t, malformed header/hex" {
+    let payload: str = "{\"id\":\"evt_1N9x8L2eZvKYlo2C\",\"type\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"amount\":2000,\"currency\":\"usd\"}}}"
+    let s1: [str; 1] = ["whsec_test_secret_primary_01"]
+    let sig1: str = "66ad375307e5b72daa4276aacfc3e4f83251a3af97d703e33144a357fb6778dc"
+    let hdr1: str = "t=1700000000,v1=${sig1}"
+    let empty_secrets: [str; 0] = []
+
+    // Tampered body & wrong secret
+    assert (try verify_stripe_webhook(hdr1, "{\"tampered\":true}", s1, 1700000000, 300)) == .Err(Error.SignatureMismatch)
+    assert (try verify_stripe_webhook(hdr1, payload, ["whsec_wrong_secret"], 1700000000, 300)) == .Err(Error.SignatureMismatch)
+
+    // Empty secrets list & empty individual secret (even when another secret would match!)
+    assert (try verify_stripe_webhook(hdr1, payload, empty_secrets, 1700000000, 300)) == .Err(Error.EmptySecrets)
+    assert (try verify_stripe_webhook(hdr1, payload, [""], 1700000000, 300)) == .Err(Error.InvalidSecret)
+    assert (try verify_stripe_webhook(hdr1, payload, ["whsec_test_secret_primary_01", ""], 1700000000, 300)) == .Err(Error.InvalidSecret)
+
+    // Replay window rejections (expired & future skew)
+    assert (try verify_stripe_webhook(hdr1, payload, s1, 1700000301, 300)) == .Err(Error.TimestampExpired)
+    assert (try verify_stripe_webhook(hdr1, payload, s1, 1699999699, 300)) == .Err(Error.TimestampFuture)
+
+    // Malformed headers, missing/duplicate t=, missing v1=, malformed hex
+    assert (try verify_stripe_webhook("", payload, s1, 1700000000, 300)) == .Err(Error.EmptyInput)
+    assert (try verify_stripe_webhook("v1=${sig1}", payload, s1, 1700000000, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_stripe_webhook("t=1700000000,t=1700000000,v1=${sig1}", payload, s1, 1700000000, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_stripe_webhook("t=1700000000,v1=${sig1},", payload, s1, 1700000000, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_stripe_webhook(",t=1700000000,v1=${sig1}", payload, s1, 1700000000, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_stripe_webhook("t=1700000000,,v1=${sig1}", payload, s1, 1700000000, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_stripe_webhook("t1700000000,v1=${sig1}", payload, s1, 1700000000, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_stripe_webhook("=1700000000,v1=${sig1}", payload, s1, 1700000000, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_stripe_webhook("t=,v1=${sig1}", payload, s1, 1700000000, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_stripe_webhook("t=0,v1=${sig1}", payload, s1, 1700000000, 300)) == .Err(Error.InvalidTimestamp)
+    assert (try verify_stripe_webhook("t=notanumber,v1=${sig1}", payload, s1, 1700000000, 300)) == .Err(Error.InvalidTimestamp)
+    assert (try verify_stripe_webhook("t=1700000000", payload, s1, 1700000000, 300)) == .Err(Error.MissingSignature)
+    assert (try verify_stripe_webhook("t=1700000000,v0=${sig1}", payload, s1, 1700000000, 300)) == .Err(Error.MissingSignature)
+    assert (try verify_stripe_webhook("t=1700000000,v1=deadbeef", payload, s1, 1700000000, 300)) == .Err(Error.InvalidHex)
+    assert (try verify_stripe_webhook("t=1700000000,v1=zzzz375307e5b72daa4276aacfc3e4f83251a3af97d703e33144a357fb6778dc", payload, s1, 1700000000, 300)) == .Err(Error.InvalidHex)
+}
+
+// =============================================================================
+// 3. Standard Webhooks / Svix Differential Vectors & Negative Security Tests
+// =============================================================================
+
+test "standard webhooks / svix differential vectors: whsec_ strip, multi-version, key rotation" {
+    let msg_id: str = "msg_2KWPBgLlAfxdpx2AI54pPJ85f4W"
+    let ts_hdr: str = "1700000100"
+    let payload: str = "{\"type\":\"invoice.paid\",\"data\":{\"invoice_id\":\"inv_98765\",\"amount_cents\":4900}}"
+    let sec1_prefixed: [str; 1] = ["whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"]
+    let sec1_bare: [str; 1] = ["MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"]
+    let sec12: [str; 2] = [
+        "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+        "whsec_dGVzdF9zZWNyZXRfa2V5XzMyX2J5dGVzX2hlcmUhISE=",
+    ]
+    // Python-verified HMAC-SHA256 Base64 digests
+    let sig1: str = "zs7dms7heQjrLlvZViwPlux+kSUfM3lSW9WV9Ges44E="
+    let sig2: str = "/RAGsQRYZNmWjJvlZWou3RhaR8roUpOBxi9HjfdDJT4="
+    let wrong_sig: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+    // Prefixed whsec_ secret and bare Base64 secret
+    verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, sec1_prefixed, 1700000105, 300)?
+    verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, sec1_bare, 1700000105, 300)?
+
+    // Multi-sig with unknown version ignored + multiple v1 entries
+    verify_standard_webhook(
+        msg_id,
+        ts_hdr,
+        "v2,not_even_base64!! v1,${wrong_sig} v1,${sig1}",
+        payload,
+        sec1_prefixed,
+        1700000100,
+        300,
+    )?
+
+    // Key rotation across two secrets
+    verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, sec12, 1700000100, 300)?
+    verify_standard_webhook(msg_id, ts_hdr, "v1,${sig2}", payload, sec12, 1700000100, 300)?
+
+    // Exact replay window boundaries
+    verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, sec1_prefixed, 1700000400, 300)?
+    verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, sec1_prefixed, 1699999800, 300)?
+}
+
+test "standard webhooks / svix negative tests: tampered fields, bad secrets, bad headers, replay" {
+    let msg_id: str = "msg_2KWPBgLlAfxdpx2AI54pPJ85f4W"
+    let ts_hdr: str = "1700000100"
+    let payload: str = "{\"type\":\"invoice.paid\",\"data\":{\"invoice_id\":\"inv_98765\",\"amount_cents\":4900}}"
+    let sec1: [str; 1] = ["whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"]
+    let sig1: str = "zs7dms7heQjrLlvZViwPlux+kSUfM3lSW9WV9Ges44E="
+    let empty_secrets: [str; 0] = []
+
+    // Tampered payload, msg_id, or wrong secret
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", "{}", sec1, 1700000100, 300)) == .Err(Error.SignatureMismatch)
+    assert (try verify_standard_webhook("msg_other", ts_hdr, "v1,${sig1}", payload, sec1, 1700000100, 300)) == .Err(Error.SignatureMismatch)
+    assert (try verify_standard_webhook(msg_id, "1700000101", "v1,${sig1}", payload, sec1, 1700000101, 300)) == .Err(Error.SignatureMismatch)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, ["whsec_dGVzdF9zZWNyZXRfa2V5XzMyX2J5dGVzX2hlcmUhISE="], 1700000100, 300)) == .Err(Error.SignatureMismatch)
+
+    // Empty / malformed secrets
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, empty_secrets, 1700000100, 300)) == .Err(Error.EmptySecrets)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, [""], 1700000100, 300)) == .Err(Error.InvalidSecret)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, ["whsec_"], 1700000100, 300)) == .Err(Error.InvalidSecret)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, ["whsec_not*valid*b64"], 1700000100, 300)) == .Err(Error.InvalidSecret)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, ["whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "whsec_"], 1700000100, 300)) == .Err(Error.InvalidSecret)
+
+    // Empty inputs
+    assert (try verify_standard_webhook("", ts_hdr, "v1,${sig1}", payload, sec1, 1700000100, 300)) == .Err(Error.EmptyInput)
+    assert (try verify_standard_webhook(msg_id, "", "v1,${sig1}", payload, sec1, 1700000100, 300)) == .Err(Error.EmptyInput)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "", payload, sec1, 1700000100, 300)) == .Err(Error.EmptyInput)
+
+    // Invalid timestamp & replay window rejections
+    assert (try verify_standard_webhook(msg_id, "0", "v1,${sig1}", payload, sec1, 1700000100, 300)) == .Err(Error.InvalidTimestamp)
+    assert (try verify_standard_webhook(msg_id, "abc", "v1,${sig1}", payload, sec1, 1700000100, 300)) == .Err(Error.InvalidTimestamp)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, sec1, 1700000401, 300)) == .Err(Error.TimestampExpired)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}", payload, sec1, 1699999799, 300)) == .Err(Error.TimestampFuture)
+
+    // Header parsing & Base64 rejections
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v2,${sig1}", payload, sec1, 1700000100, 300)) == .Err(Error.MissingSignature)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1a,${sig1}", payload, sec1, 1700000100, 300)) == .Err(Error.MissingSignature)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,not_base64!", payload, sec1, 1700000100, 300)) == .Err(Error.InvalidBase64)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,Zg==", payload, sec1, 1700000100, 300)) == .Err(Error.InvalidBase64)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1${sig1}", payload, sec1, 1700000100, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, ",${sig1}", payload, sec1, 1700000100, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,", payload, sec1, 1700000100, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, " v1,${sig1}", payload, sec1, 1700000100, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1} ", payload, sec1, 1700000100, 300)) == .Err(Error.InvalidHeader)
+    assert (try verify_standard_webhook(msg_id, ts_hdr, "v1,${sig1}  v1,${sig1}", payload, sec1, 1700000100, 300)) == .Err(Error.InvalidHeader)
+}
+
+// =============================================================================
+// 4. GitHub Hex, Shopify Base64, and Adyen Escaped HMAC Differential Vectors
+// =============================================================================
+
+test "github sha256= hex webhook differential vectors and negative tests" {
+    // Official GitHub documentation vector
+    verify_sha256_hex_webhook(
+        "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17",
+        "sha256=",
+        "Hello, World!",
+        ["It's a Secret to Everybody"],
+    )?
+
+    // JSON payload + key rotation + uppercase hex + empty prefix
+    let payload: str = "{\"action\":\"opened\",\"number\":42,\"repository\":{\"full_name\":\"blood-finance/blood-psp-webhooks\"}}"
+    let s1: [str; 1] = ["It's a Secret to Everybody"]
+    let s12: [str; 2] = ["It's a Secret to Everybody", "rotated_github_secret_v2"]
+    let sig1: str = "580ab035d88422aee6c83ccb379dff78025f4a4d7cc6ddd8214c5940570e8f6c"
+    let sig1_up: str = "580AB035D88422AEE6C83CCB379DFF78025F4A4D7CC6DDD8214C5940570E8F6C"
+    let sig2: str = "d111e8f825dec220ae863bcd51dc14bf390d84f5154ee223ae0985c4b113114c"
+    let empty_secrets: [str; 0] = []
+
+    verify_sha256_hex_webhook("sha256=${sig1}", "sha256=", payload, s12)?
+    verify_sha256_hex_webhook("sha256=${sig2}", "sha256=", payload, s12)?
+    verify_sha256_hex_webhook("sha256=${sig1_up}", "sha256=", payload, s1)?
+    verify_sha256_hex_webhook(sig1, "", payload, s1)?
+
+    // Negative tests
+    assert (try verify_sha256_hex_webhook("sha256=${sig1}", "sha256=", "tampered", s1)) == .Err(Error.SignatureMismatch)
+    assert (try verify_sha256_hex_webhook("sha256=${sig1}", "sha256=", payload, ["wrong"])) == .Err(Error.SignatureMismatch)
+    assert (try verify_sha256_hex_webhook("sha1=${sig1}", "sha256=", payload, s1)) == .Err(Error.InvalidHeader)
+    assert (try verify_sha256_hex_webhook("", "sha256=", payload, s1)) == .Err(Error.EmptyInput)
+    assert (try verify_sha256_hex_webhook("sha256=deadbeef", "sha256=", payload, s1)) == .Err(Error.InvalidHex)
+    assert (try verify_sha256_hex_webhook("sha256=${sig1}", "sha256=", payload, empty_secrets)) == .Err(Error.EmptySecrets)
+    assert (try verify_sha256_hex_webhook("sha256=${sig1}", "sha256=", payload, ["It's a Secret to Everybody", ""])) == .Err(Error.InvalidSecret)
+}
+
+test "shopify base64 webhook differential vectors and negative tests" {
+    let payload: str = "{\"id\":820982911946154508,\"currency\":\"USD\",\"total_price\":\"199.00\"}"
+    let s1: [str; 1] = ["shpss_shopify_secret_primary"]
+    let s12: [str; 2] = ["shpss_shopify_secret_primary", "shpss_shopify_secret_rotated"]
+    let sig1: str = "M7rd3Q/IvtIzXhMwtd3ANwqkd9VJilXsgKoSSDclIN8="
+    let sig2: str = "Q+oTbTM6je8PYYnuT25sr+yavSpSWNMjtYuFs8cSBLA="
+    let empty_secrets: [str; 0] = []
+
+    verify_sha256_b64_webhook(sig1, payload, s1)?
+    verify_sha256_b64_webhook(sig1, payload, s12)?
+    verify_sha256_b64_webhook(sig2, payload, s12)?
+
+    // Negative tests
+    assert (try verify_sha256_b64_webhook(sig1, "tampered", s1)) == .Err(Error.SignatureMismatch)
+    assert (try verify_sha256_b64_webhook(sig1, payload, ["wrong"])) == .Err(Error.SignatureMismatch)
+    assert (try verify_sha256_b64_webhook("", payload, s1)) == .Err(Error.EmptyInput)
+    assert (try verify_sha256_b64_webhook("not-valid-b64", payload, s1)) == .Err(Error.InvalidBase64)
+    assert (try verify_sha256_b64_webhook(sig1, payload, empty_secrets)) == .Err(Error.EmptySecrets)
+    assert (try verify_sha256_b64_webhook(sig1, payload, ["shpss_shopify_secret_primary", ""])) == .Err(Error.InvalidSecret)
+}
+
+test "adyen signing string escaping and HMAC differential vectors" {
+    let key_hex: str = "44782DEF547AAA06C910C43932B1EB0C71FC68D9D0C057550C48EC2ACF6BA056"
+    let key_hex_lower: str = "44782def547aaa06c910c43932b1eb0c71fc68d9d0c057550c48ec2acf6ba056"
+
+    // 1. Official Adyen documentation vector
+    let std_str: str = compute_adyen_signing_string(
+        "7914073381342284",
+        "",
+        "TestMerchant",
+        "TestPayment-1407325143704",
+        "1130",
+        "EUR",
+        "AUTHORISATION",
+        "true",
+    )
+    assert std_str == "7914073381342284::TestMerchant:TestPayment-1407325143704:1130:EUR:AUTHORISATION:true"
+    let std_sig: str = "coqCmt/IZ4E3CzPvMY8zTjQVL5hYJUiBRg8UU+iCWo0="
+    verify_adyen_webhook(
+        key_hex,
+        std_sig,
+        "7914073381342284",
+        "",
+        "TestMerchant",
+        "TestPayment-1407325143704",
+        "1130",
+        "EUR",
+        "AUTHORISATION",
+        "true",
+    )?
+    verify_adyen_webhook(
+        key_hex_lower,
+        std_sig,
+        "7914073381342284",
+        "",
+        "TestMerchant",
+        "TestPayment-1407325143704",
+        "1130",
+        "EUR",
+        "AUTHORISATION",
+        "true",
+    )?
+
+    // 2. Colon and backslash escaping vector verified against Python
+    let esc_str: str = compute_adyen_signing_string(
+        "8525:1234\\99",
+        "orig:ref\\1",
+        "Acct:EU\\01",
+        "ord:123\\abc:end",
+        "2500",
+        "USD",
+        "CAPTURE",
+        "false",
+    )
+    assert esc_str == "8525\\:1234\\\\99:orig\\:ref\\\\1:Acct\\:EU\\\\01:ord\\:123\\\\abc\\:end:2500:USD:CAPTURE:false"
+    let esc_sig: str = "kbYwWjrHBVZ0LtSomiCHnWXgJZZDnw8DNhWmdgy30Dc="
+    verify_adyen_webhook(
+        key_hex,
+        esc_sig,
+        "8525:1234\\99",
+        "orig:ref\\1",
+        "Acct:EU\\01",
+        "ord:123\\abc:end",
+        "2500",
+        "USD",
+        "CAPTURE",
+        "false",
+    )?
+
+    // Escaping prevents delimiter injection collisions between adjacent fields
+    let col_a: str = compute_adyen_signing_string("a:b", "c", "m", "r", "1", "USD", "AUTH", "true")
+    let col_b: str = compute_adyen_signing_string("a", "b:c", "m", "r", "1", "USD", "AUTH", "true")
+    assert col_a != col_b
+
+    // Negative tests: tampered fields, wrong key, bad hex key, empty key/sig, bad Base64
+    assert (try verify_adyen_webhook(key_hex, std_sig, "7914073381342285", "", "TestMerchant", "TestPayment-1407325143704", "1130", "EUR", "AUTHORISATION", "true")) == .Err(Error.SignatureMismatch)
+    assert (try verify_adyen_webhook(key_hex, std_sig, "7914073381342284", "x", "TestMerchant", "TestPayment-1407325143704", "1130", "EUR", "AUTHORISATION", "true")) == .Err(Error.SignatureMismatch)
+    assert (try verify_adyen_webhook(key_hex, std_sig, "7914073381342284", "", "OtherMerchant", "TestPayment-1407325143704", "1130", "EUR", "AUTHORISATION", "true")) == .Err(Error.SignatureMismatch)
+    assert (try verify_adyen_webhook(key_hex, std_sig, "7914073381342284", "", "TestMerchant", "OtherRef", "1130", "EUR", "AUTHORISATION", "true")) == .Err(Error.SignatureMismatch)
+    assert (try verify_adyen_webhook(key_hex, std_sig, "7914073381342284", "", "TestMerchant", "TestPayment-1407325143704", "1131", "EUR", "AUTHORISATION", "true")) == .Err(Error.SignatureMismatch)
+    assert (try verify_adyen_webhook(key_hex, std_sig, "7914073381342284", "", "TestMerchant", "TestPayment-1407325143704", "1130", "USD", "AUTHORISATION", "true")) == .Err(Error.SignatureMismatch)
+    assert (try verify_adyen_webhook(key_hex, std_sig, "7914073381342284", "", "TestMerchant", "TestPayment-1407325143704", "1130", "EUR", "REFUND", "true")) == .Err(Error.SignatureMismatch)
+    assert (try verify_adyen_webhook(key_hex, std_sig, "7914073381342284", "", "TestMerchant", "TestPayment-1407325143704", "1130", "EUR", "AUTHORISATION", "false")) == .Err(Error.SignatureMismatch)
+    assert (try verify_adyen_webhook("00112233", std_sig, "7914073381342284", "", "TestMerchant", "TestPayment-1407325143704", "1130", "EUR", "AUTHORISATION", "true")) == .Err(Error.SignatureMismatch)
+    assert (try verify_adyen_webhook("", std_sig, "7914073381342284", "", "TestMerchant", "TestPayment-1407325143704", "1130", "EUR", "AUTHORISATION", "true")) == .Err(Error.InvalidSecret)
+    assert (try verify_adyen_webhook("ZZZZ", std_sig, "7914073381342284", "", "TestMerchant", "TestPayment-1407325143704", "1130", "EUR", "AUTHORISATION", "true")) == .Err(Error.InvalidHex)
+    assert (try verify_adyen_webhook(key_hex, "", "7914073381342284", "", "TestMerchant", "TestPayment-1407325143704", "1130", "EUR", "AUTHORISATION", "true")) == .Err(Error.EmptyInput)
+    assert (try verify_adyen_webhook(key_hex, "bad_b64!", "7914073381342284", "", "TestMerchant", "TestPayment-1407325143704", "1130", "EUR", "AUTHORISATION", "true")) == .Err(Error.InvalidBase64)
+}
+
+// =============================================================================
+// 5. Seeded Property Fuzz Test (Sign/Verify Roundtrips & Untrusted Input Safety)
+// =============================================================================
+
+fn fuzz_ascii(mut t: std.Tape, min_len: u64, span: u64) -> str {
+    let n: u64 = min_len + t.pick(span)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        buf.push_byte((0x20u64 + t.pick(95)).to_u8())
+    }
+    buf.to_str() ?? ""
+}
+
+test "seeded fuzz: roundtrip sign/verify, tamper detection, and parser safety never trap" (seed: u64, mut t: std.Tape) {
+    for _ in 0..12 {
+        let payload: str = fuzz_ascii(mut t, 1, 64)
+        let secret: str = fuzz_ascii(mut t, 4, 24)
+        let now_unix: u64 = 1700000000 + t.pick(10000)
+        let ts: u64 = now_unix - t.pick(120)
+        let ts_str: str = "${ts}"
+
+        // Build 1-byte tampered payload (guaranteed distinct)
+        let pb: [u8] = payload
+        let flip_idx: u64 = t.pick(pb.len())
+        let bad_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pb.len())
+        for i in 0..pb.len() {
+            if i == flip_idx {
+                let c: u8 = if pb[i] == 'A' { 'B' } else { 'A' }
+                bad_buf.push_byte(c)
+            } else {
+                bad_buf.push_byte(pb[i])
+            }
+        }
+        let tampered: str = bad_buf.to_str() ?? ""
+
+        // 1. Stripe roundtrip + tamper rejection
+        let secret_arr: [str; 1] = [secret.clone()]
+        let stripe_mac: [u8; 32] = hmac_sha256_dot2(secret, ts_str, payload)
+        let stripe_hdr: str = "t=${ts_str},v1=${hex_encode(stripe_mac)}"
+        verify_stripe_webhook(stripe_hdr, payload, secret_arr, now_unix, 300)?
+        assert (try verify_stripe_webhook(stripe_hdr, tampered, secret_arr, now_unix, 300)) == .Err(Error.SignatureMismatch)
+
+        // 2. Standard Webhooks / Svix roundtrip + tamper rejection
+        let msg_id: str = "msg_${t.pick(100000)}"
+        let raw_key: Vec<u8> = std.bytes.of_str(secret)
+        let svix_secret_arr: [str; 1] = ["whsec_${base64_encode(raw_key)}"]
+        let svix_mac: [u8; 32] = hmac_sha256_dot3(raw_key, msg_id, ts_str, payload)
+        let svix_hdr: str = "v1,${base64_encode(svix_mac)}"
+        verify_standard_webhook(msg_id, ts_str, svix_hdr, payload, svix_secret_arr, now_unix, 300)?
+        assert (try verify_standard_webhook(msg_id, ts_str, svix_hdr, tampered, svix_secret_arr, now_unix, 300)) == .Err(Error.SignatureMismatch)
+
+        // 3. GitHub hex & Shopify Base64 roundtrip + tamper rejection
+        let raw_mac: [u8; 32] = hmac_sha256(secret, payload)
+        verify_sha256_hex_webhook("sha256=${hex_encode(raw_mac)}", "sha256=", payload, secret_arr)?
+        assert (try verify_sha256_hex_webhook("sha256=${hex_encode(raw_mac)}", "sha256=", tampered, secret_arr)) == .Err(Error.SignatureMismatch)
+        verify_sha256_b64_webhook(base64_encode(raw_mac), payload, secret_arr)?
+        assert (try verify_sha256_b64_webhook(base64_encode(raw_mac), tampered, secret_arr)) == .Err(Error.SignatureMismatch)
+
+        // 4. Adyen roundtrip with arbitrary ASCII (including ':' and '\')
+        let adyen_key_hex: str = hex_encode(raw_key)
+        let adyen_str: str = compute_adyen_signing_string(payload, secret, "Acct:1\\2", "Ref:3\\4", "100", "USD", "AUTH", "true")
+        let adyen_sig: str = base64_encode(hmac_sha256(raw_key, adyen_str))
+        verify_adyen_webhook(adyen_key_hex, adyen_sig, payload, secret, "Acct:1\\2", "Ref:3\\4", "100", "USD", "AUTH", "true")?
+        assert (try verify_adyen_webhook(adyen_key_hex, adyen_sig, tampered, secret, "Acct:1\\2", "Ref:3\\4", "100", "USD", "AUTH", "true")) == .Err(Error.SignatureMismatch)
+
+        // 5. Untrusted arbitrary ASCII headers/inputs must NEVER trap
+        let junk: str = fuzz_ascii(mut t, 0, 80)
+        let _ = try hex_decode(junk)
+        let _ = try hex_decode_32(junk)
+        let _ = try base64_decode(junk)
+        let _ = try base64_decode_32(junk)
+        let _ = try parse_unix_timestamp(junk)
+        let _ = try parse_stripe_signature_header(junk)
+        let _ = try verify_stripe_webhook(junk, payload, secret_arr, now_unix, 300)
+        let _ = try verify_standard_webhook(junk, junk, junk, payload, svix_secret_arr, now_unix, 300)
+        let _ = try verify_sha256_hex_webhook(junk, "sha256=", payload, secret_arr)
+        let _ = try verify_sha256_b64_webhook(junk, payload, secret_arr)
+        let _ = try verify_adyen_webhook(junk, junk, junk, junk, junk, junk, junk, junk, junk, junk)
+    }
+    assert seed < std.u64.MAX
+}

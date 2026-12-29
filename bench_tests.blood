@@ -1,0 +1,41 @@
+namespace blood_psp_webhooks
+
+/// Benchmarks full Stripe `Stripe-Signature` header parse, replay-window check, streaming
+/// HMAC-SHA256, and constant-time 32-byte digest comparison.
+pub fn bench_verify_stripe_webhook(mut b: std.perf.Bencher) -> u64 {
+    let header: str = "t=1700000000,v1=66ad375307e5b72daa4276aacfc3e4f83251a3af97d703e33144a357fb6778dc"
+    let payload: str = "{\"id\":\"evt_1N9x8L2eZvKYlo2C\",\"type\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"amount\":2000,\"currency\":\"usd\"}}}"
+    let secrets: [str; 1] = ["whsec_test_secret_primary_01"]
+    let ok_count: u64 = 0
+    while b.step() {
+        let res: Result<(), Error> = try verify_stripe_webhook(header, payload, secrets, 1700000010, 300)
+        assert res.is_ok()
+        ok_count += 1
+    }
+    ok_count.black_box()
+}
+
+/// Benchmarks full Standard Webhooks / Svix verification (`whsec_` Base64 secret decode,
+/// `v1,<b64>` signature decode, replay-window check, streaming HMAC-SHA256, and `ct_eq`).
+pub fn bench_verify_standard_webhook(mut b: std.perf.Bencher) -> u64 {
+    let msg_id: str = "msg_2KWPBgLlAfxdpx2AI54pPJ85f4W"
+    let ts_hdr: str = "1700000100"
+    let sig_hdr: str = "v1,zs7dms7heQjrLlvZViwPlux+kSUfM3lSW9WV9Ges44E="
+    let payload: str = "{\"type\":\"invoice.paid\",\"data\":{\"invoice_id\":\"inv_98765\",\"amount_cents\":4900}}"
+    let secrets: [str; 1] = ["whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"]
+    let ok_count: u64 = 0
+    while b.step() {
+        let res: Result<(), Error> = try verify_standard_webhook(
+            msg_id,
+            ts_hdr,
+            sig_hdr,
+            payload,
+            secrets,
+            1700000105,
+            300,
+        )
+        assert res.is_ok()
+        ok_count += 1
+    }
+    ok_count.black_box()
+}

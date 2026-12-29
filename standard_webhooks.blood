@@ -1,0 +1,109 @@
+namespace blood_psp_webhooks
+
+/// Prefix optionally carried by Standard Webhooks / Svix signing secrets.
+pub const STANDARD_WEBHOOK_SECRET_PREFIX: str = "whsec_"
+
+fn decode_standard_secret(secret: str) -> Vec<u8> fails { Error } {
+    let b64_part: str = if secret.starts_with(STANDARD_WEBHOOK_SECRET_PREFIX) {
+        secret[STANDARD_WEBHOOK_SECRET_PREFIX.len()..secret.len()]
+    } else {
+        secret
+    }
+    if b64_part.is_empty() {
+        fail Error.InvalidSecret
+    }
+    base64_decode(b64_part) catch {
+        _ => fail Error.InvalidSecret
+    }
+}
+
+fn parse_standard_signatures(sig_header: str) -> Vec<[u8; 32]> fails { Error } {
+    let hb: [u8] = sig_header
+    let n: u64 = hb.len()
+    let sigs: Vec<[u8; 32]> = Vec.with_capacity(2)
+
+    let tok_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || hb[i] == ' ' {
+            let comma_idx: u64 = i
+            let j: u64 = tok_start
+            while j < i {
+                if hb[j] == ',' {
+                    comma_idx = j
+                    break
+                }
+                j += 1
+            }
+            if comma_idx == i || comma_idx == tok_start || comma_idx + 1 == i {
+                fail Error.InvalidHeader
+            }
+            let ver: str = sig_header[tok_start..comma_idx]
+            let val: str = sig_header[(comma_idx + 1)..i]
+            if ver == "v1" {
+                let decoded: [u8; 32] = base64_decode_32(val)?
+                sigs.push(decoded)
+            }
+            tok_start = i + 1
+        }
+        i += 1
+    }
+
+    if sigs.is_empty() {
+        fail Error.MissingSignature
+    }
+    sigs
+}
+
+/// Strictly verifies a Standard Webhooks / Svix webhook delivery (`webhook-id`,
+/// `webhook-timestamp`, `webhook-signature`) against `payload` and one or more active signing
+/// secrets (with optional `whsec_` prefix and strict Base64 secret decoding).
+///
+/// - Rejects empty secret slices (`Error.EmptySecrets`) and any empty or non-Base64 secret
+///   (`Error.InvalidSecret`).
+/// - Rejects empty `msg_id`, `timestamp_header`, or `sig_header` (`Error.EmptyInput`).
+/// - Parses space-delimited `<version>,<base64_sig>` entries, ignoring unknown versions while
+///   requiring at least one valid `v1` signature (`Error.MissingSignature`) and rejecting any
+///   malformed `v1` Base64 signature (`Error.InvalidBase64`).
+/// - Enforces replay protection against `now_unix` with symmetric `tolerance_secs`.
+/// - Computes `HMAC-SHA256(decoded_secret, "${msg_id}.${timestamp_header}.${payload}")` and
+///   verifies via `ct_eq`.
+pub fn verify_standard_webhook(
+    msg_id: str,
+    timestamp_header: str,
+    sig_header: str,
+    payload: str,
+    secrets: [str],
+    now_unix: u64,
+    tolerance_secs: u64,
+) fails { Error } {
+    if secrets.len() == 0 {
+        fail Error.EmptySecrets
+    }
+    let decoded_keys: Vec<Vec<u8>> = Vec.with_capacity(secrets.len())
+    for s_idx in 0..secrets.len() {
+        decoded_keys.push(decode_standard_secret(secrets[s_idx])?)
+    }
+
+    if msg_id.is_empty() || timestamp_header.is_empty() || sig_header.is_empty() {
+        fail Error.EmptyInput
+    }
+    let ts: u64 = parse_unix_timestamp(timestamp_header)?
+    let v1_sigs: Vec<[u8; 32]> = parse_standard_signatures(sig_header)?
+    validate_timestamp_window(ts, now_unix, tolerance_secs, tolerance_secs)?
+
+    let matched: bool = false
+    for k_idx in 0..decoded_keys.len() {
+        let expected: [u8; 32] = hmac_sha256_dot3(decoded_keys[k_idx], msg_id, timestamp_header, payload)
+        for v_idx in 0..v1_sigs.len() {
+            let sig: [u8; 32] = v1_sigs[v_idx]
+            if ct_eq(expected, sig) {
+                matched = true
+            }
+        }
+    }
+
+    if !matched {
+        fail Error.SignatureMismatch
+    }
+}
