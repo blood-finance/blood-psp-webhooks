@@ -1,10 +1,10 @@
 # Security Policy (`blood-psp-webhooks`)
 
-> **Pre-Alpha / Unaudited:** `blood-psp-webhooks` is experimental, built on pre-alpha `anomalyco/blood` (`v0.0.26`), and has not undergone an independent cryptographic or security audit.
+> **Pre-Alpha / Unaudited:** `blood-psp-webhooks` is experimental, built on pre-alpha `anomalyco/blood` (`v0.0.28`), and has not undergone an independent cryptographic or security audit.
 
 ## Constant-Time Caveat
 
-`ct_eq` implements a best-effort XOR-accumulator byte comparison using `.black_box()` without inline assembly barriers. Because compiler codegen and CPU microarchitecture behavior are not formally verified constant-time in Blood `0.0.26`, treat timing resistance as best-effort.
+`ct_eq` implements a best-effort XOR-accumulator byte comparison using `.black_box()` without inline assembly barriers. Because compiler codegen and CPU microarchitecture behavior are not formally verified constant-time in Blood `0.0.28`, treat timing resistance as best-effort.
 
 ## Security Scope
 

@@ -2,13 +2,13 @@
 
 **A pure, deterministic, zero-capability (`caps: []`) PSP webhook signature verification library for Stripe, Standard Webhooks / Svix, GitHub, Shopify, and Adyen written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money payment processing without an independent security review. `ct_eq` is a best-effort XOR-accumulator byte comparison without inline assembly timing barriers.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended for production real-money payment processing without an independent security review. `ct_eq` is a best-effort XOR-accumulator byte comparison without inline assembly timing barriers.
 
 Every verifier declares zero production `needs { ... }` host services and accepts an explicit `now_unix: u64` clock reading — keeping cryptographic webhook verification completely isolated from `.Clock`, `.Net`, `.Fs`, `.Env`, and `.Process`.
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · explicit `now_unix: u64` |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 13/13 VM & `-O3` native · `--guard=underflow` · `--asan` |
