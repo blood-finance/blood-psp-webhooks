@@ -1,8 +1,8 @@
 # `blood-psp-webhooks`
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money payment processing without an independent security review. `ct_eq` is a best-effort XOR-accumulator byte comparison without inline assembly timing barriers.
+**A pure, deterministic, zero-capability (`caps: []`) PSP webhook signature verification library for Stripe, Standard Webhooks / Svix, GitHub, Shopify, and Adyen written in [Blood](https://github.com/anomalyco/blood).**
 
-**`blood-psp-webhooks`** is a pure, deterministic, zero-capability (`caps: []`) PSP webhook signature verification library written in [Blood](https://github.com/anomalyco/blood).
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money payment processing without an independent security review. `ct_eq` is a best-effort XOR-accumulator byte comparison without inline assembly timing barriers.
 
 Every verifier declares zero production `needs { ... }` host services and accepts an explicit `now_unix: u64` clock reading — keeping cryptographic webhook verification completely isolated from `.Clock`, `.Net`, `.Fs`, `.Env`, and `.Process`.
 
@@ -60,6 +60,8 @@ pub fn handle_stripe(
     )?
 }
 ```
+
+> Star `blood-psp-webhooks` to keep explicit-clock Stripe, Svix/Standard Webhooks, Adyen, Shopify, and GitHub verifiers handy.
 
 ## Verification & Benchmarks
 
