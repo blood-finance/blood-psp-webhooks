@@ -12,9 +12,9 @@ Every verifier declares zero production `needs { ... }` host services and accept
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · explicit `now_unix: u64` |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 13/13 VM & `-O3` native · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (188 cases, 16 corpus, **1,152 edges** observed) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **99.05%** (104/105 viable killed, **0 unviable**, 0 timeouts; 1 mathematically equivalent `>=` vs `>`) |
-| **Native `-O3` Speed** | `bench_verify_standard_webhook`: **245.9 ns/iter** (~4.07M/s) · `bench_verify_stripe_webhook`: **252.6 ns/iter** (~3.96M/s) |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (210 cases, 16 corpus, **1,137 edges** observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **99.03%** (102/103 viable killed, **0 unviable**, 0 timeouts; 1 mathematically equivalent `>=` vs `>`) |
+| **Native `-O3` Speed** | `bench_verify_standard_webhook`: **250.3 ns/iter** (~4.00M/s) · `bench_verify_stripe_webhook`: **256.7 ns/iter** (~3.90M/s) |
 
 ## Features (`v0.1.0`)
 
@@ -32,7 +32,7 @@ Every verifier declares zero production `needs { ... }` host services and accept
 - **GitHub, Shopify & Adyen (`providers.blood`):**
   - `verify_sha256_hex_webhook(header, prefix, payload, secrets)` — GitHub `X-Hub-Signature-256` (`prefix = "sha256="`) or bare hex (`prefix = ""`) with multi-secret rotation.
   - `verify_sha256_b64_webhook(header, payload, secrets)` — Shopify `X-Shopify-Hmac-Sha256` / generic Base64 HMAC-SHA256 with multi-secret rotation.
-  - `compute_adyen_signing_string(...)` & `verify_adyen_webhook(...)` — exact Adyen `\` -> `\\` and `:` -> `\:` escaping across all 8 canonical notification fields with hex-decoded HMAC key and Base64 signature verification.
+  - `compute_adyen_signing_string(...)` & `verify_adyen_webhook(...)` — exact 8-field `:`-joined `NotificationRequestItem` canonical signing string (matching Adyen's official Node SDK `hmacValidator.ts`, without legacy HPP escaping) with hex-decoded HMAC key and Base64 signature verification.
 
 ## Install
 
@@ -78,8 +78,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `blood_psp_webhooks.bench_verify_stripe_webhook` | **252.6 ns/iter** | 255.8 ns/iter | 1.7 MiB | Full `Stripe-Signature` parse + replay check + streaming HMAC-SHA256 + `ct_eq` (~3.96M/s) |
-| `blood_psp_webhooks.bench_verify_standard_webhook` | **245.9 ns/iter** | 246.8 ns/iter | 1.8 MiB | Full Standard Webhooks / Svix `whsec_` decode + `v1,<b64>` parse + streaming HMAC-SHA256 + `ct_eq` (~4.07M/s) |
+| `blood_psp_webhooks.bench_verify_stripe_webhook` | **256.7 ns/iter** | 279.8 ns/iter | 1.7 MiB | Full `Stripe-Signature` parse + replay check + streaming HMAC-SHA256 + `ct_eq` (~3.90M/s) |
+| `blood_psp_webhooks.bench_verify_standard_webhook` | **250.3 ns/iter** | 252.3 ns/iter | 1.8 MiB | Full Standard Webhooks / Svix `whsec_` decode + `v1,<b64>` parse + streaming HMAC-SHA256 + `ct_eq` (~4.00M/s) |
 
 ## Contributing & Security
 

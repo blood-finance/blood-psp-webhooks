@@ -9,7 +9,7 @@
 ## Security Scope
 
 High-priority security issues include:
-- Signature verification bypasses, key-rotation confusion, or encoding malleability (hex/Base64/Adyen escaping)
+- Signature verification bypasses, key-rotation confusion, or encoding malleability (hex/Base64/canonical signing)
 - Replay-window bypasses, integer overflow/underflow in timestamp validation, or duplicate `t=` smuggling
 - Panics, traps, or memory safety issues on untrusted webhook headers or payloads
 - Any accidental capability creep out of `caps: []`

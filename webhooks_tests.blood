@@ -349,7 +349,7 @@ test "standard webhooks / svix negative tests: tampered fields, bad secrets, bad
 }
 
 // =============================================================================
-// 4. GitHub Hex, Shopify Base64, and Adyen Escaped HMAC Differential Vectors
+// 4. GitHub Hex, Shopify Base64, and Adyen Notification HMAC Differential Vectors
 // =============================================================================
 
 test "github sha256= hex webhook differential vectors and negative tests" {
@@ -406,7 +406,7 @@ test "shopify base64 webhook differential vectors and negative tests" {
     assert (try verify_sha256_b64_webhook(sig1, payload, ["shpss_shopify_secret_primary", ""])) == .Err(Error.InvalidSecret)
 }
 
-test "adyen signing string escaping and HMAC differential vectors" {
+test "adyen notification signing string and HMAC differential vectors" {
     let key_hex: str = "44782DEF547AAA06C910C43932B1EB0C71FC68D9D0C057550C48EC2ACF6BA056"
     let key_hex_lower: str = "44782def547aaa06c910c43932b1eb0c71fc68d9d0c057550c48ec2acf6ba056"
 
@@ -448,8 +448,35 @@ test "adyen signing string escaping and HMAC differential vectors" {
         "true",
     )?
 
-    // 2. Colon and backslash escaping vector verified against Python
-    let esc_str: str = compute_adyen_signing_string(
+    // 2. Regression vector: merchantReference containing ':' ("order:42") MUST NOT be escaped
+    // Matches Adyen/adyen-node-api-library hmacValidator.ts (lines 91-101) & Python HMAC-SHA256
+    let colon_ref_str: str = compute_adyen_signing_string(
+        "7914073381342284",
+        "",
+        "TestMerchant",
+        "order:42",
+        "1130",
+        "EUR",
+        "AUTHORISATION",
+        "true",
+    )
+    assert colon_ref_str == "7914073381342284::TestMerchant:order:42:1130:EUR:AUTHORISATION:true"
+    let colon_ref_sig: str = "y2ddoSA9Ee4E3C+/yb8qL1YOyeOHd91Vxl2FNN1mXzs="
+    verify_adyen_webhook(
+        key_hex,
+        colon_ref_sig,
+        "7914073381342284",
+        "",
+        "TestMerchant",
+        "order:42",
+        "1130",
+        "EUR",
+        "AUTHORISATION",
+        "true",
+    )?
+
+    // 3. Raw colon and backslash vector verified against Python (no HPP escaping on webhooks)
+    let raw_str: str = compute_adyen_signing_string(
         "8525:1234\\99",
         "orig:ref\\1",
         "Acct:EU\\01",
@@ -459,11 +486,11 @@ test "adyen signing string escaping and HMAC differential vectors" {
         "CAPTURE",
         "false",
     )
-    assert esc_str == "8525\\:1234\\\\99:orig\\:ref\\\\1:Acct\\:EU\\\\01:ord\\:123\\\\abc\\:end:2500:USD:CAPTURE:false"
-    let esc_sig: str = "kbYwWjrHBVZ0LtSomiCHnWXgJZZDnw8DNhWmdgy30Dc="
+    assert raw_str == "8525:1234\\99:orig:ref\\1:Acct:EU\\01:ord:123\\abc:end:2500:USD:CAPTURE:false"
+    let raw_sig: str = "0+kguI0YHg/xQ08kKywEIL9kaz156lD5fCpmnHWWhOc="
     verify_adyen_webhook(
         key_hex,
-        esc_sig,
+        raw_sig,
         "8525:1234\\99",
         "orig:ref\\1",
         "Acct:EU\\01",
@@ -473,11 +500,20 @@ test "adyen signing string escaping and HMAC differential vectors" {
         "CAPTURE",
         "false",
     )?
-
-    // Escaping prevents delimiter injection collisions between adjacent fields
-    let col_a: str = compute_adyen_signing_string("a:b", "c", "m", "r", "1", "USD", "AUTH", "true")
-    let col_b: str = compute_adyen_signing_string("a", "b:c", "m", "r", "1", "USD", "AUTH", "true")
-    assert col_a != col_b
+    // Legacy HPP-escaped signature MUST NOT verify for NotificationRequestItem webhooks
+    let hpp_escaped_sig: str = "kbYwWjrHBVZ0LtSomiCHnWXgJZZDnw8DNhWmdgy30Dc="
+    assert (try verify_adyen_webhook(
+        key_hex,
+        hpp_escaped_sig,
+        "8525:1234\\99",
+        "orig:ref\\1",
+        "Acct:EU\\01",
+        "ord:123\\abc:end",
+        "2500",
+        "USD",
+        "CAPTURE",
+        "false",
+    )) == .Err(Error.SignatureMismatch)
 
     // Negative tests: tampered fields, wrong key, bad hex key, empty key/sig, bad Base64
     assert (try verify_adyen_webhook(key_hex, std_sig, "7914073381342285", "", "TestMerchant", "TestPayment-1407325143704", "1130", "EUR", "AUTHORISATION", "true")) == .Err(Error.SignatureMismatch)
@@ -553,9 +589,10 @@ test "seeded fuzz: roundtrip sign/verify, tamper detection, and parser safety ne
         verify_sha256_b64_webhook(base64_encode(raw_mac), payload, secret_arr)?
         assert (try verify_sha256_b64_webhook(base64_encode(raw_mac), tampered, secret_arr)) == .Err(Error.SignatureMismatch)
 
-        // 4. Adyen roundtrip with arbitrary ASCII (including ':' and '\')
+        // 4. Adyen roundtrip with arbitrary ASCII (including ':' and '\', joined raw with ':')
         let adyen_key_hex: str = hex_encode(raw_key)
         let adyen_str: str = compute_adyen_signing_string(payload, secret, "Acct:1\\2", "Ref:3\\4", "100", "USD", "AUTH", "true")
+        assert adyen_str == "${payload}:${secret}:Acct:1\\2:Ref:3\\4:100:USD:AUTH:true"
         let adyen_sig: str = base64_encode(hmac_sha256(raw_key, adyen_str))
         verify_adyen_webhook(adyen_key_hex, adyen_sig, payload, secret, "Acct:1\\2", "Ref:3\\4", "100", "USD", "AUTH", "true")?
         assert (try verify_adyen_webhook(adyen_key_hex, adyen_sig, tampered, secret, "Acct:1\\2", "Ref:3\\4", "100", "USD", "AUTH", "true")) == .Err(Error.SignatureMismatch)
